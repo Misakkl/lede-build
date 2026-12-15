@@ -1,0 +1,297 @@
+name: Build LEDE ZTE Firmware
+
+# 触发方式：
+#   1. 定时检查上游（每天 3 次），有更新才编译
+#   2. 手动运行，可强制重编
+# 不挂 push 触发：仓库里只有工作流文件，改一行就烧 3 小时不值得。
+# 改完工作流后想验证，用 Actions 页面的 Run workflow 手动点一次。
+on:
+  schedule:
+    - cron: '0 18 * * *'   # 02:00 北京时间
+    - cron: '0 2 * * *'    # 10:00 北京时间
+    - cron: '0 10 * * *'   # 18:00 北京时间
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '上游无更新也强制编译'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: lede-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: https://github.com/coolsnowwolf/lede.git
+  UPSTREAM_BRANCH: master
+  TAG_PREFIX: lede
+
+jobs:
+  # ---------- 第一步：检查上游是否有更新 ----------
+  check:
+    name: Check upstream
+    runs-on: ubuntu-latest
+    outputs:
+      sha: ${{ steps.up.outputs.sha }}
+      short: ${{ steps.up.outputs.short }}
+      # 注意：changed 是由步骤 probe（Check if this build already exists）输出的，
+      # 不是 up。写成 steps.up.outputs.changed 会永远为空，
+      # build 的 if 条件永远为假，定时任务从来不会编译。
+      changed: ${{ steps.probe.outputs.changed }}
+      tag: ${{ steps.up.outputs.tag }}
+    steps:
+      - name: Resolve upstream HEAD
+        id: up
+        run: |
+          set -euo pipefail
+          git ls-remote "$UPSTREAM" "refs/heads/$UPSTREAM_BRANCH" > remote.txt
+          SHA=$(awk '{print $1}' remote.txt)
+          echo "upstream sha: $SHA"
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "short=${SHA:0:8}" >> "$GITHUB_OUTPUT"
+          echo "tag=$TAG_PREFIX-${SHA:0:8}" >> "$GITHUB_OUTPUT"
+
+      - name: Check if this build already exists
+        id: probe
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: lede-${{ steps.up.outputs.short }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "该版本已构建过: $TAG"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "该版本未构建，需要编译: $TAG"
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  # ---------- 第二步：一次编译全部 ZTE 机型 ----------
+  build:
+    name: Build LEDE ZTE ZX279133 / ZX279132
+    needs: check
+    if: needs.check.outputs.changed == 'true' || inputs.force == true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Prepare the runner
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            fastjar file flex g++-multilib gawk gcc-multilib gettext genisoimage \
+            git gperf help2man intltool jq libc6-dev-i386 libelf-dev libfuse-dev \
+            libglib2.0-dev libgmp-dev libltdl-dev libmpc-dev libmpfr-dev \
+            libncurses-dev libnsl-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool llvm ninja-build p7zip-full patch pkgconf python3 python3-dev \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs unzip wget xmlto xxd \
+            xz-utils zlib1g-dev zstd
+          sudo apt-get clean
+          df -h .
+
+      - name: Clone LEDE
+        env:
+          SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # 完整克隆：scripts/getver.sh 用 git rev-list 统计 REBOOT 之后的提交数，
+          # 浅克隆会让版本号算错。
+          git clone "$UPSTREAM" lede
+          cd lede
+          git checkout "$SHA"
+          echo "编译提交: $(git rev-parse HEAD)"
+          git log -1 --format='%h %ad %s' --date=iso
+
+      - name: Update and install feeds
+        working-directory: lede
+        run: |
+          set -euo pipefail
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure and check all ZTE profiles
+        working-directory: lede
+        run: |
+          set -euo pipefail
+          options=(
+            CONFIG_TARGET_zte=y
+            CONFIG_TARGET_zte_zx279133=y
+            CONFIG_TARGET_MULTI_PROFILE=y
+            CONFIG_TARGET_ALL_PROFILES=y
+            CONFIG_TARGET_PER_DEVICE_ROOTFS=y
+            CONFIG_TARGET_ROOTFS_INITRAMFS=y
+            CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=y
+            CONFIG_TARGET_ROOTFS_SQUASHFS=y
+            CONFIG_JSON_OVERVIEW_IMAGE_INFO=y
+            CONFIG_USE_APK=y
+          )
+          printf '%s\n' "${options[@]}" > .config
+          make defconfig
+          for option in "${options[@]}"; do
+            grep -Fx "$option" .config
+          done
+
+          # 设备清单以 image/*.mk 里的 TARGET_DEVICES 为准，与 .config 逐项比对。
+          export LC_ALL=C
+          find target/linux/zte/image -name '*.mk' -exec \
+            awk '$1 == "TARGET_DEVICES" && $2 == "+=" { print $3 }' {} + |
+            sort > zte-devices.txt
+          test -s zte-devices.txt
+          sed -n 's/^CONFIG_TARGET_DEVICE_zte_zx279133_DEVICE_\(.*\)=y$/\1/p' .config |
+            sort | diff -u zte-devices.txt -
+
+      - name: Cache source downloads
+        uses: actions/cache@v6
+        with:
+          path: lede/dl
+          key: lede-zte-downloads-${{ needs.check.outputs.short }}
+          restore-keys: lede-zte-downloads-
+
+      - name: Download sources
+        working-directory: lede
+        env:
+          CURL_OPTIONS: --speed-limit 1024 --speed-time 60
+        run: |
+          set -euo pipefail
+          # 顶层 download 循环只看最后一个 target 的返回值，所以分开跑每个 goal。
+          for goal in tools/flock/compile tools/download toolchain/download package/download target/download; do
+            make -j24 "$goal" || make -j1 V=s "$goal"
+          done
+
+      - name: Build firmware
+        working-directory: lede
+        env:
+          # 默认的包集哈希会让包列表相同的机型共享同一个 rootfs，
+          # 这里强制每个机型各自独立构建 rootfs。
+          ROOTFS_KEY: 'mkfs_packages_id=$(DEVICE_NAME)'
+        run: |
+          set -euo pipefail
+          make -j24 -l"$(($(nproc) + 2))" "$ROOTFS_KEY" || make -j1 V=s "$ROOTFS_KEY"
+
+      - name: Verify images and collect per-device manifests
+        working-directory: lede
+        run: |
+          set -euo pipefail
+          export LC_ALL=C
+          images=bin/targets/zte/zx279133
+          kernels=(build_dir/target-*/linux-zte_zx279133)
+          test "${#kernels[@]}" -eq 1
+          kernel="${kernels[0]}"
+          (cd "$images" && sha256sum -c sha256sums)
+          jq -r '.profiles | keys[]' "$images/profiles.json" | diff -u zte-devices.txt -
+
+          mkdir -p firmware
+          cp "$images"/{profiles.json,config.buildinfo,feeds.buildinfo,version.buildinfo} zte-devices.txt firmware/
+          git rev-parse HEAD > firmware/source-revision.txt
+          jq -r '.profiles[].images[].name' "$images/profiles.json" |
+            while read -r image; do cp "$images/$image" firmware/; done
+          jq -r '.profiles[].images[] | "\(.sha256)  \(.name)"' "$images/profiles.json" |
+            (cd firmware && sha256sum -c -)
+
+          while read -r device; do
+            echo "Checking $device"
+            prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json")
+            root="$kernel/target-dir-$device"
+            test -s "$root/lib/apk/db/installed"
+            test -s "$kernel/zte-initrd.$device.cpio"
+            staging_dir/host/bin/apk --root "$root" --no-logfile list --quiet \
+              --manifest --no-network --repositories-file /dev/null |
+              sort | sed 's/ / - /' > "firmware/$prefix.manifest"
+            for pkg in kmod-zte-npu-pon zte-pon-tools luci-app-zte-pon kmod-zte-direct-ge \
+                       kmod-phy-realtek kmod-usb3 kmod-usb-storage kmod-usb-storage-uas \
+                       kmod-zte-npu kmod-zte-fnoffload kmod-npu-tun npu-qos sqm-npu-policy; do
+              grep -q "^$pkg - " "firmware/$prefix.manifest" || {
+                echo "::error::$device is missing $pkg"
+                exit 1
+              }
+            done
+
+            test -s "firmware/$prefix-initramfs.itb"
+            case "$device" in
+              zte_f7615mv3|zte_g7715v5) ;; # RAM-only profiles
+              *)
+                test -s "$kernel/root.squashfs+pkg=$device"
+                test -s "firmware/$prefix-squashfs-sysupgrade.bin"
+                ;;
+            esac
+          done < zte-devices.txt
+
+          cd firmware
+          sha256sum ./* > ../sha256sums
+          mv ../sha256sums .
+          echo "Built $(wc -l < zte-devices.txt) ZTE profiles and $(jq '[.profiles[].images[]] | length' profiles.json) images." >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Stage verified release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: lede-zte-zx279133
+          path: lede/firmware/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+
+      - name: Upload build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: zte-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
+          path: |
+            lede/zte-devices.txt
+            lede/.config
+            lede/logs/
+          include-hidden-files: true
+          if-no-files-found: warn
+
+  # ---------- 第三步：发布 Release（旧版本保留） ----------
+  release:
+    name: Publish LEDE firmware
+    needs: [check, build]
+    if: needs.check.outputs.changed == 'true' || inputs.force == true
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: lede-zte-zx279133
+          path: firmware
+
+      - name: Verify and publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ needs.check.outputs.sha }}
+          SHORT: ${{ needs.check.outputs.short }}
+          TAG: ${{ needs.check.outputs.tag }}
+          TZ: Asia/Shanghai
+        run: |
+          set -euo pipefail
+          cd firmware
+          sha256sum -c sha256sums
+          test "$(cat source-revision.txt)" = "$SHA"
+          cat > "$RUNNER_TEMP/notes.md" <<EOF
+          自动跟随上游 [coolsnowwolf/lede](https://github.com/coolsnowwolf/lede) 构建 LEDE 固件（ZTE ZX279132 / ZX279133）。
+
+          - 上游提交：\`$SHA\`
+          - 机型：$(wc -l < zte-devices.txt) 个 profile，各自独立 rootfs
+          - 镜像：$(jq '[.profiles[].images[]] | length' profiles.json) 个
+          - 产物来源：\`bin/targets/zte/zx279133/\`
+
+          按自己的机型选镜像；只有 initramfs 的机型为 RAM 启动；每个 manifest 列出了该机型安装的软件包。
+          EOF
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./* --clobber --repo "$GITHUB_REPOSITORY"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "LEDE ZTE ZX279133 / ZX279132 $SHORT" \
+              --notes-file "$RUNNER_TEMP/notes.md"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "LEDE ZTE ZX279133 / ZX279132 $SHORT" \
+              --notes-file "$RUNNER_TEMP/notes.md" ./*
+          fi

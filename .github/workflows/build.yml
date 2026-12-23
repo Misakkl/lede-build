@@ -195,12 +195,30 @@ jobs:
           jq -r '.profiles[].images[] | "\(.sha256)  \(.name)"' "$images/profiles.json" |
             (cd firmware && sha256sum -c -)
 
-          while read -r device; do
+          # 每台设备实际会产出的镜像清单：让 Make 在套用继承默认值之后展开 IMAGES。
+          # 上游会不断新增机型（如 2026-12 的 cmcc_fxm6000、cmdc_dcmg150 只有
+          # initramfs，IMAGES := 为空），写死设备名/镜像后缀迟早会漏。
+          # shellcheck disable=SC2016
+          make -rs --no-print-directory -C target/linux/zte/image TOPDIR="$PWD" DUMP=1 SUBTARGET=zx279133 \
+            'Device/DumpInfo=$(1) $(if $(strip $(IMAGES)),$(IMAGES),initramfs-only)' |
+            sort -u > zte-images.txt
+          cut -d ' ' -f1 zte-images.txt | diff -u zte-devices.txt -
+
+          while read -r device expected; do
             echo "Checking $device"
-            prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json")
+            prefix=$(jq -er --arg d "$device" '.profiles[$d].image_prefix' "$images/profiles.json") || {
+              echo "::error::$device: profiles.json 里没有 image_prefix"
+              exit 1
+            }
             root="$kernel/target-dir-$device"
-            test -s "$root/lib/apk/db/installed"
-            test -s "$kernel/zte-initrd.$device.cpio"
+            test -s "$root/lib/apk/db/installed" || {
+              echo "::error::$device: 缺少 $root/lib/apk/db/installed"
+              exit 1
+            }
+            test -s "$kernel/zte-initrd.$device.cpio" || {
+              echo "::error::$device: 缺少 $kernel/zte-initrd.$device.cpio"
+              exit 1
+            }
             staging_dir/host/bin/apk --root "$root" --no-logfile list --quiet \
               --manifest --no-network --repositories-file /dev/null |
               sort | sed 's/ / - /' > "firmware/$prefix.manifest"
@@ -213,15 +231,33 @@ jobs:
               }
             done
 
-            test -s "firmware/$prefix-initramfs.itb"
-            case "$device" in
-              zte_f7615mv3|zte_g7715v5) ;; # RAM-only profiles
+            test -s "firmware/$prefix-initramfs.itb" || {
+              echo "::error::$device: 缺少 firmware/$prefix-initramfs.itb"
+              exit 1
+            }
+            case "$expected" in
+              initramfs-only)
+                test ! -e "firmware/$prefix-squashfs-sysupgrade.bin" || {
+                  echo "::error::$device 预期只有 initramfs，却多出了 sysupgrade.bin"
+                  exit 1
+                }
+                ;;
+              sysupgrade.bin)
+                test -s "$kernel/root.squashfs+pkg=$device" || {
+                  echo "::error::$device: 缺少 $kernel/root.squashfs+pkg=$device"
+                  exit 1
+                }
+                test -s "firmware/$prefix-squashfs-sysupgrade.bin" || {
+                  echo "::error::$device: 缺少 firmware/$prefix-squashfs-sysupgrade.bin"
+                  exit 1
+                }
+                ;;
               *)
-                test -s "$kernel/root.squashfs+pkg=$device"
-                test -s "firmware/$prefix-squashfs-sysupgrade.bin"
+                echo "::error::Unexpected image list for $device: $expected"
+                exit 1
                 ;;
             esac
-          done < zte-devices.txt
+          done < zte-images.txt
 
           cd firmware
           sha256sum ./* > ../sha256sums
@@ -244,7 +280,9 @@ jobs:
           name: zte-diagnostics-${{ github.run_number }}.${{ github.run_attempt }}
           path: |
             lede/zte-devices.txt
+            lede/zte-images.txt
             lede/.config
+            lede/bin/targets/zte/zx279133/profiles.json
             lede/logs/
           include-hidden-files: true
           if-no-files-found: warn
